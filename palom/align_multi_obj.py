@@ -566,7 +566,9 @@ class MultiObjAligner:
         if plot_shifts:
             figs_before = self._fignums()
             try:
-                shift_plotter.plot_shifts(domain_labels=domain_labels)
+                shift_plotter.plot_shifts(
+                    domain_labels=domain_labels, domain_tol=domain_tol
+                )
             except Exception as e:
                 plot_failed = True
                 logger.warning(f"Failed plotting shifts: {e}")

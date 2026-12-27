@@ -430,22 +430,79 @@ class MultiResAligner:
             for k, v in zip(*np.unique(levels, return_counts=True))
         }
 
-    def plot_shifts(self, max_radius=None, domain_labels=None):
+    # QC figure colours. Offset groups take categorical slots in fixed order,
+    # three at most: on a map any colour can sit beside any other, and only
+    # three slots stay apart under colour-blindness when every pair counts.
+    # Further groups fold into one neutral "other". The rung that supplied a
+    # block is ordered (finer -> coarser), so it gets one hue from light to dark
+    # rather than unrelated pastels. A block no rung resolved is a QC state, not
+    # a level, so it gets a status colour.
+    QC_GROUP_COLORS = ("#257de0", "#f47230", "#00b894")
+    QC_OTHER_COLOR = "#9c9c9c"
+    QC_LEVEL_RAMP = (
+        "#84b9f3", "#338ced", "#1b64be", "#0f4a96", "#0e3d7e"
+    )
+    QC_UNRESOLVED_COLOR = "#dc3c3d"
+    QC_INK = "#191919"
+    QC_INK_SECONDARY = "#666666"
+
+    def raw_pixel_shifts(self):
+        """Per block, the shift that puts the moving image back on the
+        reference's own pixel grid: ``(n_blocks, 2)`` in finest-rung pixels,
+        or None when the two images' pixel sizes differ.
+
+        Anything fixed to the scanner's pixel grid rather than to the tissue
+        (sensor fixed-pattern noise, a stitching seam, JPEG blocking) correlates
+        at exactly this shift. On bare glass that can be the strongest signal in
+        a block, and then the block's "shift" undoes the affine rather than
+        refining it -- 2026-10-12 CD8 against CD4: 2,257 blocks at (-336, +141)
+        for a raw-pixel shift of (-335, +141). It means something only when both
+        scans share a pixel size: same scanner, same magnification.
+        """
+        al = self.aligners[0]
+        px1 = self.reader1.pixel_size * self.reader1.level_downsamples[self.level1]
+        px2 = self.reader2.pixel_size * self.reader2.level_downsamples[al.level2]
+        if not np.isclose(px1, px2, rtol=0.01):
+            return None
+        h, w = al.grid_shape
+        bh, bw = al.ref_img.chunksize[-2:]
+        rr, cc = np.meshgrid(
+            (np.arange(h) + 0.5) * bh, (np.arange(w) + 0.5) * bw, indexing="ij"
+        )
+        ref_xy = np.stack([cc.ravel(), rr.ravel(), np.ones(rr.size)])
+        # the affine maps moving -> reference; a block's shift is moving minus
+        # reference, so the raw-pixel shift is where the inverse lands it
+        moving_xy = np.linalg.inv(np.asarray(al.affine_matrix, dtype=float)) @ ref_xy
+        return (moving_xy[:2] - ref_xy[:2])[::-1].T
+
+    def plot_shifts(self, max_radius=None, domain_labels=None, domain_tol=None):
         import matplotlib.colors
         import matplotlib.figure
+        import matplotlib.patches
         import matplotlib.pyplot as plt
         import skimage.color
         from mpl_toolkits.axes_grid1 import make_axes_locatable
 
+        from . import shift_domains
         from .cli import flow
-        
-        shape = self.aligners[0].grid_shape
+
+        tol = shift_domains.DEFAULT_TOL if domain_tol is None else domain_tol
+
+        def _pct(share):
+            return "<1%" if 0 < share < 0.005 else f"{share:.0%}"
+        al0 = self.aligners[0]
+        shape = al0.grid_shape
         shifts = self.shifts.T.reshape(2, *shape)
 
         # `valid_masks` already encodes finiteness (constrain's isfinite guard)
         # and `self.shifts` is finite by contract, so the valid region is exactly
         # where any level won.
         mask = np.max(self.valid_masks, axis=0)
+        # The object's own blocks: rung 0 measures only inside the object mask
+        # and leaves inf elsewhere. Shares are of these, not of the whole grid
+        # -- most of a grid can be background.
+        in_object = np.all(np.isfinite(al0.original_shifts), axis=1).reshape(shape)
+        n_object = max(int(in_object.sum()), 1)
 
         if max_radius is None:
             # `np.percentile` of an empty selection raises; an all-invalid grid
@@ -464,7 +521,7 @@ class MultiResAligner:
             max_radius=max_radius
         )
         rgb = skimage.color.lab2rgb(lab, channel_axis=0)
-        
+
         # backdrop only -- the coarsest level, independent of `thumbnail_level1`
         # (which selects the *registration* thumbnail, and may be a fixed
         # physical pixel size rather than a level at all)
@@ -475,84 +532,245 @@ class MultiResAligner:
         thumbnail_extent = flow.get_img_extent(
             thumbnail.shape, self.reader1.level_downsamples[thumbnail_level]
         )
-        
+        backdrop = np.log1p(thumbnail)
+
         flow_extent = flow.get_img_extent(shape, self.block_footprints[0][0])
+
+        # Domains are connected components, so one offset cut apart by bone or
+        # by a strip of loose blocks counts as several -- the CD8 field holds
+        # two offsets and reported 18 domains. Grouping domains whose offsets
+        # agree says how many offsets there actually are; colour follows that.
+        groups = []
+        if domain_labels is not None:
+            labels = np.asarray(domain_labels).reshape(shape)
+            groups = shift_domains.group_by_offset(self.shifts, labels, tol=tol)
+        # Flag a group sitting on the raw-pixel shift -- but only when that
+        # shift is clearly away from zero. Otherwise "no correction" and
+        # "locked to the scanner grid" look the same, and the flag would fire
+        # on every well-registered slide.
+        raw = self.raw_pixel_shifts()
+        raw_center = None
+        if raw is not None and in_object.any():
+            raw_center = np.median(raw[in_object.ravel()], axis=0)
+            if np.linalg.norm(raw_center) <= tol:
+                raw_center = None
+        for g in groups:
+            g["share"] = g["blocks"] / n_object
+            g["raw_pixel"] = bool(
+                raw_center is not None
+                and np.linalg.norm(
+                    g["offset"] - np.median(raw[np.isin(labels, g["domains"]).ravel()], axis=0)
+                )
+                <= tol / 2
+            )
+        # the first few groups get a colour each, the rest share one; both the
+        # domain map and the key's rings read this
+        n_named = min(len(groups), len(self.QC_GROUP_COLORS))
+        gcolors = list(self.QC_GROUP_COLORS[:n_named])
+        if len(groups) > n_named:
+            gcolors.append(self.QC_OTHER_COLOR)
 
         # A fourth panel only when there is a partition to show. Without it
         # the domains are visible as log text alone, which cannot answer the
         # question the figure exists for: *where* are they.
         n_panels = 3 + (domain_labels is not None)
-        widths = (.5, 1, 1) + ((1,) if domain_labels is not None else ())
-        w, h = matplotlib.figure.figaspect(shape[0] / (shape[1] * n_panels))
+        widths = (.8, 1, 1) + ((1,) if domain_labels is not None else ())
+        w, h = matplotlib.figure.figaspect(shape[0] / (shape[1] * sum(widths)))
         fig = plt.figure(figsize=(w, h))
-        gs = fig.add_gridspec(1, n_panels, width_ratios=widths)
-
-        ax1 = fig.add_subplot(gs[1])
-        ax1.imshow(np.log1p(thumbnail), alpha=1, extent=thumbnail_extent, cmap='gray')
-        ax1.imshow(np.dstack([*rgb, mask]), extent=flow_extent, alpha=0.8)
-        _cax = make_axes_locatable(ax1).append_axes("right", size="5%", pad=0.05)
-        _cax.axis('off')
-        ax1.axis('off')
-
-        ax2 = fig.add_subplot(gs[2], sharex=ax1, sharey=ax1)
-        ax2.imshow(np.log1p(thumbnail), alpha=1, extent=thumbnail_extent, cmap='gray')
-        # Use the first N of Set3's 12 fixed colors so a given level keeps the
-        # same color regardless of total level count, while the colorbar only
-        # spans the levels that actually exist (argmax indexes 0..N-1).
-        n_masks = len(self.valid_masks)
-        cmap = matplotlib.colors.ListedColormap(
-            matplotlib.colormaps['Set3'].colors[:n_masks]
+        # `top` leaves room for the panel titles under the figure's suptitle
+        gs = fig.add_gridspec(
+            1, n_panels, width_ratios=widths, wspace=0.25, top=0.8
         )
-        im = ax2.imshow(
-            np.argmax(self.valid_masks, axis=0),
-            extent=flow_extent, alpha=0.5 * mask,
-            cmap=cmap, vmin=-.5, vmax=n_masks-.5,
-        )
-        divider = make_axes_locatable(ax2)
-        cax = divider.append_axes("right", size="5%", pad=0.05)
 
-        cbar = plt.colorbar(im, cax=cax, ticks=range(len(self.valid_masks)))
-        cbar.set_ticklabels(self.levels)
-
-        if domain_labels is not None:
-            labels = np.asarray(domain_labels)
-            ax3 = fig.add_subplot(gs[3], sharex=ax1, sharey=ax1)
-            ax3.imshow(
-                np.log1p(thumbnail), alpha=1, extent=thumbnail_extent, cmap="gray"
-            )
-            n_dom = int(labels.max()) + 1
-            if n_dom > 0:
-                # tab20 rather than Set3: adjacent domains have to be told
-                # apart, and Set3's pastels wash out over the backdrop
-                dcmap = matplotlib.colors.ListedColormap(
-                    matplotlib.colormaps["tab20"].colors[: max(n_dom, 1)]
+        def _title(ax, head, sub=None):
+            ax.set_title(head, fontsize=8, color=self.QC_INK, loc="left", pad=13 if sub else 4)
+            if sub:
+                ax.text(
+                    0, 1.01, sub, transform=ax.transAxes, fontsize=6.5,
+                    color=self.QC_INK_SECONDARY, va="bottom", ha="left",
                 )
+
+        def _spacer(ax):
+            # every map panel reserves the same colorbar strip, so the three
+            # maps stay the same size whether or not they carry a colorbar;
+            # hung from the top like the key, so all four titles share a line
+            divider = make_axes_locatable(ax)
+            divider.set_anchor("N")
+            return divider.append_axes("right", size="5%", pad=0.05)
+
+        # -- residual shift field
+        ax1 = fig.add_subplot(gs[1])
+        ax1.imshow(backdrop, alpha=1, extent=thumbnail_extent, cmap='gray')
+        ax1.imshow(np.dstack([*rgb, mask]), extent=flow_extent, alpha=0.8)
+        _spacer(ax1).axis('off')
+        _title(ax1, "Residual shift after the affine", "colour = direction and size, key at left")
+        # level-0 pixel ticks on the first map only, for finding a block in a
+        # viewer; the other maps share its axes
+        ax1.tick_params(labelsize=6, colors=self.QC_INK_SECONDARY, length=2)
+        for side in ax1.spines.values():
+            side.set_visible(False)
+
+        # -- pyramid level that supplied each block
+        ax2 = fig.add_subplot(gs[2], sharex=ax1, sharey=ax1)
+        ax2.imshow(backdrop, alpha=1, extent=thumbnail_extent, cmap='gray')
+        n_masks = len(self.valid_masks)
+        ramp = list(self.QC_LEVEL_RAMP)
+        if n_masks > len(ramp):
+            ramp = [
+                matplotlib.colors.to_hex(c) for c in
+                matplotlib.colors.LinearSegmentedColormap.from_list("", ramp)(
+                    np.linspace(0, 1, n_masks)
+                )
+            ]
+        winner = np.argmax(self.valid_masks, axis=0)
+        unresolved = in_object & ~mask
+        has_unresolved = bool(unresolved.any())
+        level_img = np.where(mask, winner, n_masks)
+        colors = ramp[:n_masks] + ([self.QC_UNRESOLVED_COLOR] if has_unresolved else [])
+        im = ax2.imshow(
+            level_img,
+            extent=flow_extent, alpha=0.75 * (mask | unresolved),
+            cmap=matplotlib.colors.ListedColormap(colors),
+            vmin=-.5, vmax=len(colors) - .5,
+        )
+        cbar = plt.colorbar(im, cax=_spacer(ax2), ticks=range(len(colors)))
+        shares = [(in_object & mask & (winner == k)).sum() / n_object for k in range(n_masks)]
+        ticklabels = [f"{lv}  {_pct(s)}" for lv, s in zip(self.levels, shares)]
+        if has_unresolved:
+            ticklabels.append(f"none  {_pct(unresolved.sum() / n_object)}")
+        cbar.set_ticklabels(ticklabels)
+        cbar.ax.tick_params(labelsize=6, colors=self.QC_INK_SECONDARY, length=0)
+        cbar.outline.set_visible(False)
+        _title(ax2, "Pyramid level that supplied each shift", "finest first; share of the object's blocks")
+        ax2.axis('off')
+
+        # -- domains, coloured by offset group
+        if domain_labels is not None:
+            ax3 = fig.add_subplot(gs[3], sharex=ax1, sharey=ax1)
+            ax3.imshow(backdrop, alpha=1, extent=thumbnail_extent, cmap="gray")
+            _spacer(ax3).axis("off")
+            n_dom = int(labels.max()) + 1
+            group_img = np.full(shape, -1)
+            for gi, g in enumerate(groups):
+                group_img[np.isin(labels, g["domains"])] = min(gi, n_named)
+            if groups:
                 # loose blocks are transparent, not a colour -- they are the
                 # absence of a domain, and colouring them invents one
-                dim = ax3.imshow(
-                    np.where(labels >= 0, labels, 0),
-                    extent=flow_extent, alpha=0.55 * (labels >= 0),
-                    cmap=dcmap, vmin=-0.5, vmax=n_dom - 0.5,
+                ax3.imshow(
+                    np.where(group_img >= 0, group_img, 0),
+                    extent=flow_extent, alpha=0.7 * (group_img >= 0),
+                    cmap=matplotlib.colors.ListedColormap(gcolors),
+                    vmin=-.5, vmax=len(gcolors) - .5,
                 )
-                dcax = make_axes_locatable(ax3).append_axes(
-                    "right", size="5%", pad=0.05
+            handles = []
+            for gi, g in enumerate(groups[:n_named]):
+                dy, dx = g["offset"]
+                text = (
+                    f"({dy:+.0f}, {dx:+.0f}) px   {_pct(g['share'])}"
+                    f"   {len(g['domains'])} domain{'s' * (len(g['domains']) > 1)}"
                 )
-                cb = plt.colorbar(dim, cax=dcax, ticks=range(n_dom))
-                cb.set_label("domain", fontsize=6)
-            else:
-                make_axes_locatable(ax3).append_axes(
-                    "right", size="5%", pad=0.05
-                ).axis("off")
-            # Deliberately no loose count: `plot_shifts` does not know which
-            # blocks belong to the object, so it can only count the whole grid
-            # -- 650 "loose" for an object of 1698 blocks that is 100% covered.
-            # Loose blocks are visible here as transparency, and the log line
-            # carries the count bounded to the object.
-            ax3.set_title(f"{n_dom} domain(s)", fontsize=6)
+                if g["raw_pixel"]:
+                    text += "\n    = raw-pixel position: scanner grid, not tissue"
+                handles.append(matplotlib.patches.Patch(color=gcolors[gi], label=text))
+            if len(groups) > n_named:
+                rest = groups[n_named:]
+                handles.append(matplotlib.patches.Patch(
+                    color=self.QC_OTHER_COLOR,
+                    label=f"{len(rest)} other offsets   {_pct(sum(g['share'] for g in rest))}",
+                ))
+            loose = int((in_object & (labels < 0)).sum())
+            if loose:
+                handles.append(matplotlib.patches.Patch(
+                    facecolor="none", edgecolor=self.QC_INK_SECONDARY, linewidth=0.5,
+                    label=f"no domain   {_pct(loose / n_object)}",
+                ))
+            if handles:
+                ax3.legend(
+                    handles=handles, loc="upper left", bbox_to_anchor=(0, -0.01),
+                    fontsize=6.5, frameon=False, labelcolor=self.QC_INK,
+                    handlelength=1.2, handleheight=1.0, borderaxespad=0,
+                )
+            # Deliberately no loose count in the title: the legend carries it,
+            # bounded to the object.
+            _title(
+                ax3,
+                f"{n_dom} domain{'s' * (n_dom != 1)}, {len(groups)} distinct"
+                f" offset{'s' * (len(groups) != 1)}",
+                f"domains whose offsets agree within {tol:g} px share a colour",
+            )
             ax3.axis("off")
 
-        _ = flow.plot_legend(
-            np.array([*shifts, mask]),
-            max_radius, True, True, plot_flow=False, ax=fig.add_subplot(gs[0])
+        # -- key: the colour wheel, with the measured shifts on it
+        axk = fig.add_subplot(gs[0])
+        # same wheel as `flow.plot_legend`, but transparent outside the disc
+        # rather than black
+        disc = np.mgrid[-1:1:501j, -1:1:501j]
+        inside = np.linalg.norm(disc, axis=0) <= 1
+        wheel = skimage.color.lab2rgb(
+            np.dstack(flow.shifts_to_lab(disc * inside, l_factor=50, ab_factor=100))
+        )
+        axk.imshow(
+            np.dstack([wheel, inside]),
+            extent=(-max_radius, max_radius, max_radius, -max_radius),
+        )
+        # top-aligned with the maps, whose titles sit on the same line
+        axk.set_anchor("N")
+        sel = (mask & in_object).ravel()
+        measured = self.shifts[sel]
+        if measured.size:
+            # Placed as they are coloured: beyond `max_radius` a shift is
+            # pinned to the rim. Counted per bin and drawn as bubbles, because
+            # thousands of identical shifts are otherwise a single dot -- and
+            # the zero shift, drawn in its own flow colour, was black on the
+            # wheel's black centre.
+            mag = np.linalg.norm(measured, axis=1)
+            pinned = measured * np.minimum(1, max_radius / np.maximum(mag, 1e-9))[:, None]
+            bin_size = max_radius / 40
+            keys, counts = np.unique(
+                np.round(pinned / bin_size).astype(int), axis=0, return_counts=True
+            )
+            pos = keys * bin_size
+            axk.scatter(
+                pos[:, 1], pos[:, 0], s=4 + 160 * counts / counts.max(),
+                facecolor="white", edgecolor=self.QC_INK, linewidths=0.4,
+                alpha=0.9, zorder=3,
+            )
+        for gi, g in enumerate(groups[:n_named]):
+            off = g["offset"] * min(1, max_radius / max(np.linalg.norm(g["offset"]), 1e-9))
+            axk.scatter(
+                off[1], off[0], s=260, facecolor="none", edgecolor=gcolors[gi],
+                linewidths=1.6, zorder=4,
+            )
+            axk.annotate(
+                _pct(g["share"]), (off[1], off[0]), xytext=(9, -9),
+                textcoords="offset points", fontsize=6.5, color=self.QC_INK,
+                zorder=5,
+                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8),
+            )
+        if raw_center is not None:
+            rc = raw_center * min(1, max_radius / np.linalg.norm(raw_center))
+            axk.scatter(
+                rc[1], rc[0], marker="x", s=30, color=self.QC_INK, linewidths=1,
+                zorder=6,
+            )
+            # pointing inward, so the label stays on the wheel wherever the
+            # marker sits on the rim
+            inward = -np.sign([rc[1], -rc[0]] + np.finfo(float).eps)
+            axk.annotate(
+                "raw-pixel\nposition", (rc[1], rc[0]),
+                xytext=tuple(12 * inward), textcoords="offset points",
+                fontsize=6, color=self.QC_INK,
+                ha="left" if inward[0] > 0 else "right",
+                va="bottom" if inward[1] > 0 else "top", zorder=6,
+                bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8),
+            )
+        axk.set_xlabel("dx (px)", fontsize=6, color=self.QC_INK_SECONDARY)
+        axk.set_ylabel("dy (px)", fontsize=6, color=self.QC_INK_SECONDARY)
+        axk.tick_params(labelsize=6, colors=self.QC_INK_SECONDARY, length=2)
+        for side in axk.spines.values():
+            side.set_visible(False)
+        _title(
+            axk, "Shift distribution",
+            f"bubble size = block count; rim = {max_radius:.0f} px or more",
         )
         return fig

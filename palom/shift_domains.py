@@ -184,3 +184,45 @@ def max_separation(shifts, labels):
     return float(
         max(np.linalg.norm(a - b) for i, a in enumerate(offsets) for b in offsets[i + 1:])
     )
+
+
+def group_by_offset(shifts, labels, tol=DEFAULT_TOL):
+    """Domains whose offsets agree within `tol`, merged: one row per distinct
+    offset, largest first.
+
+    For display. Domains are connected components, so one offset cut apart by
+    disagreeing or loose blocks counts as several -- the 2026-10-12 CD8 field
+    holds two offsets and reported 18 domains. The groups say how many offsets
+    there are. Single linkage over the domains' offsets; each row carries the
+    group's median shift (`offset`), its block count and its domain labels.
+    """
+    labels = np.asarray(labels)
+    field = np.asarray(shifts, dtype=float).reshape(*labels.shape, 2)
+    offsets = domain_offsets(shifts, labels)
+    names = sorted(offsets)
+    parent = {n: n for n in names}
+
+    def root(n):
+        while parent[n] != n:
+            n = parent[n]
+        return n
+
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if np.linalg.norm(offsets[a] - offsets[b]) <= tol:
+                parent[root(a)] = root(b)
+    members = {}
+    for n in names:
+        members.setdefault(root(n), []).append(n)
+    rows = []
+    for doms in members.values():
+        sel = np.isin(labels, doms)
+        vals = field[sel]
+        vals = vals[np.isfinite(vals).all(axis=-1)]
+        rows.append({
+            "offset": np.median(vals, axis=0),
+            "blocks": int(sel.sum()),
+            "domains": doms,
+        })
+    rows.sort(key=lambda r: -r["blocks"])
+    return rows
