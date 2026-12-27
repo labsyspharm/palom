@@ -261,3 +261,43 @@ def test_coverage_of_zero_is_not_flagged_twice():
         domains=dict(domains=[], separation=0.0, coverage=0.0),
     )
     assert "REVIEW" not in mo.qc_summary()
+
+
+# --- grouping domains by offset (display) ----------------------------------
+
+
+def test_one_offset_split_by_a_gap_is_one_group():
+    """Two domains apart in space but at the same offset are one offset."""
+    shifts, shape = _field([
+        [A, A, None, A, A],
+        [B, B, None, B, B],
+    ])
+    labels = sd.label_domains(shifts, shape)
+    assert labels.max() + 1 == 4
+    groups = sd.group_by_offset(shifts, labels)
+    assert len(groups) == 2
+    assert sorted(len(g["domains"]) for g in groups) == [2, 2]
+    assert {tuple(g["offset"]) for g in groups} == {A, B}
+
+
+def test_groups_are_largest_first_and_count_their_blocks():
+    shifts, shape = _field([
+        [A, A, A, None, B],
+        [A, A, A, None, B],
+    ])
+    groups = sd.group_by_offset(shifts, sd.label_domains(shifts, shape))
+    assert [g["blocks"] for g in groups] == [6, 2]
+    assert tuple(groups[0]["offset"]) == A
+
+
+def test_offsets_beyond_tol_stay_apart():
+    near = (A[0] + 25.0, A[1])
+    shifts, shape = _field([[A, A, None, near, near]])
+    labels = sd.label_domains(shifts, shape)
+    assert len(sd.group_by_offset(shifts, labels, tol=20.0)) == 2
+    assert len(sd.group_by_offset(shifts, labels, tol=30.0)) == 1
+
+
+def test_no_domains_no_groups():
+    shifts, shape = _field([[A, None, B]])
+    assert sd.group_by_offset(shifts, sd.label_domains(shifts, shape)) == []
