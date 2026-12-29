@@ -22,11 +22,14 @@ def convert_bf(
     output: str | pathlib.Path,
     compression: str = "jpeg",
     pixel_size: float | None = None,
+    level: int = 0,
     num_threads: int = 0,
 ):
     """`compression`: "jpeg" (quality 90) or a lossless codec such as "zlib".
     `pixel_size` (µm) overrides the file's own; the conversion refuses to run
-    when the file has none and none is given."""
+    when the file has none and none is given. `level` picks the input pyramid
+    level to start from (0 = full resolution, 1 = 2x down on a 2x pyramid); the
+    output pixel size scales with it."""
     input, output = pathlib.Path(input), pathlib.Path(output)
     if not output.name.endswith((".ome.tif", ".ome.tiff")):
         error(output, "Output must end with .ome.tif or .ome.tiff")
@@ -34,14 +37,15 @@ def convert_bf(
         error(output, "Output file exists, remove before continuing")
 
     reader = get_reader(input)(input, pixel_size=pixel_size)
-    img = reader.pyramid[0]
+    img = reader.pyramid[level]
     if img.shape[0] != 3 or img.dtype != np.uint8:
         error(input, f"Input must be 8-bit RGB; found {img.shape[0]} x {img.dtype}")
     if not reader.has_pixel_size:
         error(input, "No pixel size in the file's metadata; pass --pixel_size (µm)")
+    px_size = reader.pixel_size * reader.level_downsamples[level]
     logger.info(
-        f"{input.name}: {img.shape[2]} x {img.shape[1]} px,"
-        f" {reader.pixel_size} µm/px, {compression}"
+        f"{input.name} level {level}: {img.shape[2]} x {img.shape[1]} px,"
+        f" {px_size} µm/px, {compression}"
     )
 
     def tiles0():
@@ -61,9 +65,9 @@ def convert_bf(
         (*img.shape[1:], 3),
         (1, 1, 1, *img.shape[1:], 3),
         axes="YXS",
-        PhysicalSizeX=reader.pixel_size,
+        PhysicalSizeX=px_size,
         PhysicalSizeXUnit="µm",
-        PhysicalSizeY=reader.pixel_size,
+        PhysicalSizeY=px_size,
         PhysicalSizeYUnit="µm",
     )
     write_rgb_pyramid(

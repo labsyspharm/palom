@@ -47,6 +47,15 @@ def test_convert_keeps_pixel_size(tmp_path, rgb, compression):
     assert _px_size(out) == [PX, PX]
 
 
+def test_convert_from_level_1(tmp_path, rgb):
+    full, half = tmp_path / "full.ome.tif", tmp_path / "half.ome.tif"
+    convert_bf.convert_bf(_source(tmp_path, rgb), full, compression="zlib")
+    convert_bf.convert_bf(full, half, compression="zlib", level=1)
+    with tifffile.TiffFile(half) as h, tifffile.TiffFile(full) as f:
+        np.testing.assert_array_equal(h.series[0].asarray(), f.series[0].levels[1].asarray())
+    assert _px_size(half) == [2 * PX, 2 * PX]
+
+
 def test_convert_refuses_missing_pixel_size(tmp_path, rgb):
     with pytest.raises(RuntimeError):
         convert_bf.convert_bf(_source(tmp_path, rgb, px=None), tmp_path / "o.ome.tif")
