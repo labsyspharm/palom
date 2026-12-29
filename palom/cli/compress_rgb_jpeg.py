@@ -1,7 +1,6 @@
 # based on
 # https://github.com/labsyspharm/ome-tiff-pyramid-tools/blob/master/rgb_merge.py
 import concurrent.futures
-import itertools
 import multiprocessing
 import os
 import pathlib
@@ -15,6 +14,8 @@ import tqdm
 import zarr
 
 from loguru import logger
+
+TILE_SIZE = 1024
 
 
 def error(path, msg):
@@ -51,72 +52,15 @@ def compress_rgb(
     if pathlib.Path(output).exists():
         error(output, "Output file exists, remove before continuing")
 
-    if num_threads == 0:
-        if hasattr(os, "sched_getaffinity"):
-            num_threads = len(os.sched_getaffinity(0))
-        else:
-            num_threads = multiprocessing.cpu_count()
-        logger.info(f"Using {num_threads} worker threads based on available CPUs")
-
     image0 = zarr.open(series.aszarr(level=0))
     metadata = ome_types.from_xml(tiff.ome_metadata)
 
-    base_shape = image0.shape[1:]
-    tile_size = 1024
-    num_levels = np.ceil(np.log2(max(base_shape) / tile_size)) + 1
-    factors = 2 ** np.arange(num_levels)
-    shapes = [
-        tuple(s) for s in (np.ceil(np.array(base_shape) / factors[:, None])).astype(int)
-    ]
-    cshapes = [tuple(s) for s in np.ceil(np.divide(shapes, tile_size)).astype(int)]
-    logger.info("Pyramid level sizes:")
-    for i, shape in enumerate(shapes):
-        shape_fmt = "%d x %d" % (shape[1], shape[0])
-        ori_size = " (original size)" if i == 0 else ""
-        logger.info(f"    Level {i + 1}: {shape_fmt}{ori_size}")
-
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
-
     def tiles0():
-        zimg = image0
-        ts = tile_size
-        ch, cw = cshapes[0]
-        for j in range(ch):
-            for i in range(cw):
-                tile = zimg[:, ts * j : ts * (j + 1), ts * i : ts * (i + 1)]
-                tile = tile.transpose(1, 2, 0)
+        ts = TILE_SIZE
+        for y in range(0, image0.shape[1], ts):
+            for x in range(0, image0.shape[2], ts):
                 # Must copy() to provide contiguous array for jpeg encoder.
-                yield tile.copy()
-
-    def tiles(level):
-        if level == 0:
-            yield from tiles0()
-        tiff_out = tifffile.TiffFile(output, is_ome=False)
-        zimg = zarr.open(tiff_out.series[0].aszarr(level=level - 1))
-        ts = tile_size * 2
-
-        def tile(coords):
-            j, i = coords
-            tile = zimg[ts * j : ts * (j + 1), ts * i : ts * (i + 1)]
-            tile = skimage.transform.downscale_local_mean(tile, (2, 2, 1))
-            tile = np.round(tile).astype(np.uint8)
-            return tile
-
-        ch, cw = cshapes[level]
-        coords = itertools.product(range(ch), range(cw))
-        yield from pool.map(tile, coords)
-
-    def progress(level):
-        ch, cw = cshapes[level]
-        t = tqdm.tqdm(
-            tiles(level),
-            desc=f"    Level {level + 1}",
-            total=ch * cw,
-            unit="tile",
-        )
-        # Fix issue with tifffile's peek_iterator causing a missed update.
-        t.update()
-        return iter(t)
+                yield image0[:, y : y + ts, x : x + ts].transpose(1, 2, 0).copy()
 
     metadata.uuid = uuid.uuid4().urn
     # Reconfigure metadata for a single 3-sample channel.
@@ -137,20 +81,102 @@ def compress_rgb(
     # Hack to work around ome_types always writing the default color.
     ome_xml = ome_xml.replace('Color="-1"', "")
 
-    software = tiff.pages[0].software
+    write_rgb_pyramid(
+        tiles0(),
+        image0.shape[1:],
+        output,
+        ome_xml,
+        software=tiff.pages[0].software,
+        num_threads=num_threads,
+    )
+
+
+def write_rgb_pyramid(
+    tiles0, base_shape, output, ome_xml, software=None, compression="jpeg", num_threads=0
+):
+    """Write an interleaved-RGB pyramidal OME-TIFF.
+
+    `tiles0` yields the level-0 (h, w, 3) uint8 tiles, TILE_SIZE square (smaller
+    at the right and bottom edges), row by row. Each lower level is the 2x mean
+    of the level just written, read back from `output`. Only one row of tiles is
+    computed ahead of the writer, so RAM stays flat whatever the image size.
+
+    `compression` is "jpeg" (quality 90, stored as YCbCr) or a lossless codec
+    tifffile writes, such as "zlib".
+    """
+    if num_threads == 0:
+        if hasattr(os, "sched_getaffinity"):
+            num_threads = len(os.sched_getaffinity(0))
+        else:
+            num_threads = multiprocessing.cpu_count()
+        logger.info(f"Using {num_threads} worker threads based on available CPUs")
+
+    tile_size = TILE_SIZE
+    num_levels = np.ceil(np.log2(max(base_shape) / tile_size)) + 1
+    factors = 2 ** np.arange(num_levels)
+    shapes = [
+        tuple(s) for s in (np.ceil(np.array(base_shape) / factors[:, None])).astype(int)
+    ]
+    cshapes = [tuple(s) for s in np.ceil(np.divide(shapes, tile_size)).astype(int)]
+    logger.info("Pyramid level sizes:")
+    for i, shape in enumerate(shapes):
+        shape_fmt = "%d x %d" % (shape[1], shape[0])
+        ori_size = " (original size)" if i == 0 else ""
+        logger.info(f"    Level {i + 1}: {shape_fmt}{ori_size}")
+
+    if compression == "jpeg":
+        codec = dict(compression="jpeg", compressionargs={"level": 90})
+    else:
+        codec = dict(compression=compression, photometric="rgb")
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=num_threads)
+
+    def tiles(level):
+        if level == 0:
+            yield from tiles0
+            return
+        tiff_out = tifffile.TiffFile(output, is_ome=False)
+        zimg = zarr.open(tiff_out.series[0].aszarr(level=level - 1))
+        ts = tile_size * 2
+
+        def tile(coords):
+            j, i = coords
+            tile = zimg[ts * j : ts * (j + 1), ts * i : ts * (i + 1)]
+            tile = skimage.transform.downscale_local_mean(tile, (2, 2, 1))
+            tile = np.round(tile).astype(np.uint8)
+            return tile
+
+        ch, cw = cshapes[level]
+        # one tile row at a time: `pool.map` submits every task up front, so
+        # mapping the whole level lets finished tiles pile up in RAM whenever
+        # the writer falls behind
+        for j in range(ch):
+            yield from pool.map(tile, [(j, i) for i in range(cw)])
+
+    def progress(level):
+        ch, cw = cshapes[level]
+        t = tqdm.tqdm(
+            tiles(level),
+            desc=f"    Level {level + 1}",
+            total=ch * cw,
+            unit="tile",
+        )
+        # Fix issue with tifffile's peek_iterator causing a missed update.
+        t.update()
+        return iter(t)
+
     logger.info(f"Writing to {output}")
-    with tifffile.TiffWriter(output, ome=False, bigtiff=True) as writer:
+    with pool, tifffile.TiffWriter(output, ome=False, bigtiff=True) as writer:
         writer.write(
             data=progress(0),
             shape=shapes[0] + (3,),
             subifds=num_levels - 1,
             dtype="uint8",
             tile=(tile_size, tile_size),
-            compression="jpeg",
-            compressionargs={"level": 90},
             software=software,
             description=ome_xml.encode(),
             metadata=None,
+            **codec,
         )
         for level, shape in enumerate(shapes[1:], 1):
             writer.write(
@@ -159,8 +185,7 @@ def compress_rgb(
                 subfiletype=1,
                 dtype="uint8",
                 tile=(tile_size, tile_size),
-                compression="jpeg",
-                compressionargs={"level": 90},
+                **codec,
             )
         print()
     logger.info("Done")
